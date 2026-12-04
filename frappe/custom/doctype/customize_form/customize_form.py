@@ -163,7 +163,7 @@ class CustomizeForm(Document):
 			if "auto_repeat" in all_fields:
 				return
 
-			insert_after = self.fields[len(self.fields) - 1].fieldname
+			insert_after = self.fields[-1].fieldname if self.fields else None
 			create_custom_field(
 				self.doc_type,
 				dict(
@@ -710,7 +710,7 @@ def is_standard_or_system_generated_field(df):
 
 
 @frappe.whitelist()
-def get_link_filters_from_doc_without_customisations(doctype, fieldname):
+def get_link_filters_from_doc_without_customisations(doctype: str, fieldname: str):
 	"""Get the filters of a link field from a doc without customisations
 	In backend the customisations are not applied.
 	Customisations are applied in the client side.

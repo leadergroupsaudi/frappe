@@ -15,7 +15,7 @@ from frappe import _
 from frappe.model.document import Document
 from frappe.utils.background_jobs import get_queues_timeout
 from frappe.utils.jinja import validate_template
-from frappe.utils.safe_exec import get_safe_globals
+from frappe.utils.safe_exec import expression_safe_globals, get_safe_globals
 
 WEBHOOK_SECRET_HEADER = "X-Frappe-Webhook-Signature"
 
@@ -85,7 +85,7 @@ class Webhook(Document):
 		temp_doc = frappe.new_doc(self.webhook_doctype)
 		if self.condition:
 			try:
-				frappe.safe_eval(self.condition, eval_locals=get_context(temp_doc))
+				frappe.safe_eval(self.condition, eval_locals=get_condition_context(temp_doc))
 			except Exception as e:
 				frappe.throw(_("Invalid Condition: {}").format(str(e)))
 
@@ -134,7 +134,7 @@ class Webhook(Document):
 
 		try:
 			doc = frappe.get_cached_doc(self.webhook_doctype, self.preview_document)
-			met_condition = frappe.safe_eval(self.condition, eval_locals=get_context(doc))
+			met_condition = frappe.safe_eval(self.condition, eval_locals=get_condition_context(doc))
 		except Exception as e:
 			return _("Failed to evaluate conditions: {}").format(str(e))
 		return _("Yes") if met_condition else _("No")
@@ -151,6 +151,10 @@ class Webhook(Document):
 			return _("Failed to compute request body: {}").format(str(e))
 
 
+def get_condition_context(doc):
+	return {"doc": doc, "utils": expression_safe_globals().frappe.utils}
+
+
 def get_context(doc):
 	return {"doc": doc, "utils": get_safe_globals().get("frappe").get("utils")}
 
@@ -162,8 +166,8 @@ def enqueue_webhook(doc, webhook) -> None:
 		request_url = webhook.request_url
 		if webhook.is_dynamic_url:
 			request_url = frappe.render_template(webhook.request_url, get_context(doc))
-		headers = get_webhook_headers(doc, webhook)
 		data = get_webhook_data(doc, webhook)
+		headers = get_webhook_headers(doc, webhook, data=data)
 
 	except Exception as e:
 		frappe.logger().debug({"enqueue_webhook_error": e})
@@ -175,7 +179,7 @@ def enqueue_webhook(doc, webhook) -> None:
 			r = requests.request(
 				method=webhook.request_method,
 				url=request_url,
-				data=json.dumps(data, default=str),
+				data=frappe.as_json(data),
 				headers=headers,
 				timeout=webhook.timeout or 5,
 			)
@@ -221,15 +225,16 @@ def log_request(
 	request_log.save(ignore_permissions=True)
 
 
-def get_webhook_headers(doc, webhook):
+def get_webhook_headers(doc, webhook, data=None):
 	headers = {}
 
 	if webhook.enable_security:
-		data = get_webhook_data(doc, webhook)
+		if data is None:
+			data = get_webhook_data(doc, webhook)
 		signature = base64.b64encode(
 			hmac.new(
 				webhook.get_password("webhook_secret").encode("utf8"),
-				json.dumps(data).encode("utf8"),
+				frappe.as_json(data).encode("utf8"),
 				hashlib.sha256,
 			).digest()
 		)

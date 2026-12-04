@@ -1,12 +1,15 @@
+from email.utils import make_msgid
+
 import frappe
 from frappe import _
 from frappe.core.utils import get_parent_doc
+from frappe.desk.doctype.notification_log.notification_log import get_title, get_title_html
 from frappe.desk.doctype.notification_settings.notification_settings import (
-	is_email_notifications_enabled_for_type,
+	is_email_enabled_for_feature,
 )
 from frappe.desk.doctype.todo.todo import ToDo
 from frappe.email.doctype.email_account.email_account import EmailAccount
-from frappe.utils import get_formatted_email, get_url, parse_addr
+from frappe.utils import escape_html, get_formatted_email, get_url, get_url_to_form, parse_addr
 
 
 class CommunicationEmailMixin:
@@ -19,6 +22,22 @@ class CommunicationEmailMixin:
 		"""Get owner of the communication docs parent."""
 		parent_doc = get_parent_doc(self)
 		return parent_doc.owner if parent_doc else None
+
+	def get_notification_recipient(self):
+		"""Get notification recipient of the communication docs parent.
+
+		Calls `get_notification_email` on the parent if available; otherwise returns the owner.
+		This uses `run_method` so hooks can customize recipients per app/site.
+		"""
+		parent_doc = get_parent_doc(self)
+		if not parent_doc:
+			return None
+
+		notification_email = parent_doc.run_method("get_notification_email")
+		if notification_email:
+			return notification_email
+
+		return parent_doc.owner
 
 	def get_all_email_addresses(self, exclude_displayname=False):
 		"""Get all Email addresses mentioned in the doc along with display name."""
@@ -60,7 +79,7 @@ class CommunicationEmailMixin:
 		"""Build cc list to send an email.
 
 		* if email copy is requested by sender, then add sender to CC.
-		* If this doc is created through inbound mail, then add doc owner to cc list
+		* If this doc is created through inbound mail, then add the notification recipient to CC
 		* remove all the thread_notify disabled users.
 		* Remove standard users from email list
 		"""
@@ -77,14 +96,14 @@ class CommunicationEmailMixin:
 			cc.append(sender)
 
 		if is_inbound_mail_communcation:
-			# inform parent document owner incase communication is created through inbound mail
-			if doc_owner := self.get_owner():
-				cc.append(doc_owner)
+			# inform the configured notification recipient in case communication is created inbound
+			if notification_recipient := self.get_notification_recipient():
+				cc.append(notification_recipient)
 			cc = set(cc) - {self.sender_mailid}
-			assignees = set(self.get_assignees())
+			assignees = set(self.get_assignees()) - {self.sender_mailid}
 			# Check and remove If user disabled notifications for incoming emails on assigned document.
 			for assignee in assignees.copy():
-				if not is_email_notifications_enabled_for_type(assignee, "threads_on_assigned_document"):
+				if not is_email_enabled_for_feature(assignee, "enable_email_threads_on_assigned_document"):
 					assignees.remove(assignee)
 			cc.update(assignees)
 
@@ -271,6 +290,9 @@ class CommunicationEmailMixin:
 		)
 		bcc = self.get_mail_bcc_with_displayname(is_inbound_mail_communcation=is_inbound_mail_communcation)
 
+		if is_inbound_mail_communcation:
+			recipients, cc = cc, []
+
 		if not (recipients or cc or bcc):
 			return {}
 
@@ -278,7 +300,7 @@ class CommunicationEmailMixin:
 			print_format=print_format, print_html=print_html, print_language=print_language
 		)
 		incoming_email_account = self.get_incoming_email_account()
-		return {
+		input_dict = {
 			"recipients": recipients,
 			"cc": cc,
 			"bcc": bcc,
@@ -290,7 +312,9 @@ class CommunicationEmailMixin:
 			"reference_doctype": self.reference_doctype,
 			"reference_name": self.reference_name,
 			"attachments": final_attachments,
-			"message_id": self.message_id,
+			"message_id": make_msgid(idstring=self.name, domain=frappe.local.site)[1:-1]
+			if is_inbound_mail_communcation
+			else self.message_id,
 			"unsubscribe_message": self.get_unsubscribe_message(),
 			"delayed": True,
 			"communication": self.name,
@@ -299,6 +323,29 @@ class CommunicationEmailMixin:
 			"print_letterhead": print_letterhead,
 			"send_after": self.send_after,
 			"in_reply_to": self.in_reply_to,
+		}
+		if is_inbound_mail_communcation:
+			input_dict.update(self.get_inbound_notification())
+		return input_dict
+
+	def get_inbound_notification(self) -> dict:
+		"""Return the From, content and header of the email that tells assignees about this received email."""
+		sender = escape_html(self.get_mail_sender_with_displayname())
+		title = escape_html(get_title(self.reference_doctype, self.reference_name))
+		content = frappe.get_template("templates/emails/new_email_notification.html").render(
+			{
+				"body_content": _("{0} sent an email on {1} {2}").format(
+					frappe.bold(sender), frappe.bold(_(self.reference_doctype)), get_title_html(title)
+				),
+				"content": self.content,
+				"sender": sender,
+				"doc_link": get_url_to_form(self.reference_doctype, self.reference_name),
+			}
+		)
+		return {
+			"sender": None,
+			"content": content,
+			"header": [_("New Email on {0}").format(self.reference_name), "orange"],
 		}
 
 	def send_email(
